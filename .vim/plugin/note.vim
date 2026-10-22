@@ -14,7 +14,7 @@ function! s:get_settings(title = '') abort
     let l:note_template = get(g:, 'note_template', s:DEFAULT_NOTE_TEMPLATE)
     let l:title = a:title
     let l:ftitle = l:title ==# '' ? '' : '-' . tolower(substitute(l:title, '\s', '-', 'g'))
-    let l:filename = expand(l:note_directory . '/' . strftime(substitute(l:note_filename, '{{\s*title\s*}}', l:ftitle, 'g')))
+    let l:filename = expand(l:note_directory . '/' . strftime(substitute(l:note_filename, '{{\s*title\s*}}', { -> l:ftitle }, 'g')))
     let l:dir = fnamemodify(l:filename, ':h')
 
     return {
@@ -57,7 +57,7 @@ function! s:apply_template_if_needed(filename, template, title) abort
     for l:i in range(l:start, l:end)
         let l:line = getline(l:i)
         for [l:pat, l:rep] in items(l:replacements)
-            let l:line = substitute(l:line, l:pat, l:rep, 'g')
+            let l:line = substitute(l:line, l:pat, { -> l:rep }, 'g')
         endfor
         call setline(l:i, l:line)
     endfor
