@@ -43,100 +43,88 @@ function! s:word(text) abort
     return [word, '']
 endfunction
 
-function! s:images(text) abort
-    let rest = a:text
-    let images = []
-    let options = ''
-    try
-        while !empty(rest)
-            if rest =~# '^--\%(\s\|$\)'
-                return [images, empty(options) ? rest : options]
-            endif
-            let [word, tail] = s:word(rest)
-            let tail = substitute(tail, '^\s\+', '', '')
-            if empty(options) && rest =~# '^-'
-                let options = rest
-            endif
-            if empty(options)
-                call extend(images, ['--image', word])
-            endif
-            let rest = tail
-        endwhile
-    catch /^Codex:/
-        " Without a delimiter, this is free-form prompt text.
-    endtry
-    return [[], a:text]
-endfunction
-
-function! s:argv(text) abort
+function! s:argv(text, defaults) abort
     let rest = trim(a:text)
     let args = []
-    let valued = ['-c', '--config', '--enable', '--disable', '-i', '--image',
-                \ '-m', '--model', '--local-provider', '-p', '--profile',
-                \ '-s', '--sandbox', '-C', '--cd', '--add-dir', '--thread-source',
-                \ '--output-schema', '--color', '-o', '--output-last-message']
-    while rest =~# '^-'
-        let [word, rest] = s:word(rest)
-        let rest = substitute(rest, '^\s\+', '', '')
-        if word ==# '--'
-            break
-        endif
-        let equals = stridx(word, '=')
-        let inline = word =~# '^--' && equals >= 0
-                    \ && index(valued, strpart(word, 0, equals)) >= 0
-        if inline
-            let value = strpart(word, equals + 1)
-            let word = strpart(word, 0, equals)
-        endif
-        call add(args, word)
-        if index(valued, word) >= 0
-            if !inline
-                if empty(rest)
-                    throw 'Codex: missing value for ' . word
-                endif
-                let [value, rest] = s:word(rest)
-            endif
-            call add(args, value)
+    if rest =~# '^-'
+        " An unquoted -- separates options from the free-form prompt.
+        while !empty(rest) && rest !~# '^--\%(\s\|$\)'
+            let [word, rest] = s:word(rest)
+            call add(args, word)
             let rest = substitute(rest, '^\s\+', '', '')
-            " A delimiter makes the end of a variadic image list unambiguous.
-            if index(['-i', '--image'], word) >= 0
-                let [images, rest] = s:images(rest)
-                call extend(args, images)
-            endif
+        endwhile
+        if empty(rest)
+            throw 'Codex: use -- to separate options from the prompt'
         endif
-    endwhile
+        let rest = substitute(strpart(rest, 2), '^\s\+', '', '')
+    endif
     if empty(rest)
         throw 'Codex: prompt is required'
     endif
-    if index(args, '--skip-git-repo-check') < 0
-        call insert(args, '--skip-git-repo-check')
+    let defaults = a:defaults
+    " CodexExec supplies this flag only when the user omitted it.
+    if empty(defaults) && index(args, '--skip-git-repo-check') < 0
+        let defaults = ['--skip-git-repo-check']
     endif
-    return ['codex', 'exec', '--color', 'never'] + args + ['--', rest]
+    return ['codex', 'exec', '--color', 'never'] + defaults + args + ['--', rest]
 endfunction
 
-function! s:append(run, text) abort
-    if !bufexists(a:run.buf)
+function! s:append(run, stream, text) abort
+    let buf = a:run.buf
+    let text = substitute(a:text, '\r', '', 'g')
+    if !bufexists(buf) || empty(text)
         return
     endif
-    let text = substitute(a:text, '\r\n', "\n", 'g')
-    let text = substitute(text, '\r', '', 'g')
-    let lines = split(a:run.tail . text, "\n", 1)
-    let a:run.tail = lines[-1]
-    let last = len(getbufline(a:run.buf, 1, '$'))
-    call setbufvar(a:run.buf, '&modifiable', 1)
-    call setbufline(a:run.buf, last, lines[0])
-    if len(lines) > 1
-        call appendbufline(a:run.buf, last, lines[1:])
+    let last = getbufinfo(buf)[0].linecount
+    let followers = filter(win_findbuf(buf), {_, win -> line('.', win) == last})
+    let lines = split(text, "\n", 1)
+    let unfinished = !empty(lines[-1])
+    if !unfinished
+        call remove(lines, -1)
     endif
-    call setbufvar(a:run.buf, '&modifiable', 0)
-    for win in win_findbuf(a:run.buf)
+    let pending = get(a:run.pending, a:stream, 0)
+    let dim = a:stream ==# 'err' && has('textprop')
+    call setbufvar(buf, '&modifiable', 1)
+    try
+        if pending
+            let line = getbufline(buf, pending)[0] . remove(lines, 0)
+            call setbufline(buf, pending, line)
+            if dim
+                call prop_add(pending, 1, {'bufnr': buf, 'type': 'CodexProgress', 'length': strlen(line)})
+            endif
+        endif
+        if !empty(lines)
+            call appendbufline(buf, last, lines)
+            if a:stream ==# 'err'
+                let end = last + len(lines)
+                if !empty(a:run.progress) && a:run.progress[-1][1] == last
+                    let a:run.progress[-1][1] = end
+                else
+                    call add(a:run.progress, [last + 1, end])
+                endif
+            endif
+            if dim
+                for index in range(len(lines))
+                    if !empty(lines[index])
+                        call prop_add(last + index + 1, 1,
+                                    \ {'bufnr': buf, 'type': 'CodexProgress', 'length': strlen(lines[index])})
+                    endif
+                endfor
+            endif
+            let pending = last + len(lines)
+        endif
+        let a:run.pending[a:stream] = unfinished ? pending : 0
+    finally
+        call setbufvar(buf, '&modifiable', 0)
+    endtry
+    for win in followers
         call win_execute(win, 'normal! G')
     endfor
     redraw
 endfunction
 
-function! s:output(run, channel, text) abort
-    call s:append(a:run, a:text)
+function! s:output(run, stream, channel, text) abort
+    call s:append(a:run, a:stream, a:text)
 endfunction
 
 function! s:closed(run, channel) abort
@@ -149,9 +137,30 @@ function! s:exited(run, job, code) abort
     call s:finish(a:run)
 endfunction
 
+function! s:fold_progress() abort
+    if empty(get(b:, 'codex_progress_folds', []))
+        return
+    endif
+    setlocal foldmethod=manual foldminlines=0
+    for [first, last] in b:codex_progress_folds
+        if foldlevel(first) == 0
+            execute first . ',' . last . 'fold'
+        endif
+    endfor
+endfunction
+
 function! s:finish(run) abort
     if get(a:run, 'closed', 0) && has_key(a:run, 'code') && !a:run.done
-        call s:append(a:run, "\n\n[" . (a:run.stopped ? 'Stopped' : 'Exit ' . a:run.code) . "]\n")
+        if a:run.stopped
+            call s:append(a:run, 'status', "\n[Stopped]\n")
+        elseif a:run.code != 0
+            call s:append(a:run, 'status', "\n[Failed (exit " . a:run.code . ")]\n")
+        elseif has('folding') && !empty(a:run.progress) && bufexists(a:run.buf)
+            call setbufvar(a:run.buf, 'codex_progress_folds', a:run.progress)
+            for win in win_findbuf(a:run.buf)
+                call win_execute(win, 'call ' . expand('<SID>') . 'fold_progress()')
+            endfor
+        endif
         let a:run.done = 1
     endif
 endfunction
@@ -166,13 +175,13 @@ function! s:stop() abort
     endif
 endfunction
 
-function! s:start(text) abort
+function! s:start(text, defaults) abort
     if !empty(s:run) && !s:run.done
         echoerr 'Codex is running. Use :CodexStop first.'
         return
     endif
     try
-        let argv = s:argv(a:text)
+        let argv = s:argv(a:text, a:defaults)
     catch /^Codex:/
         echoerr v:exception
         return
@@ -187,31 +196,46 @@ function! s:start(text) abort
     setlocal nonumber norelativenumber wrap nolist nospell
     setlocal filetype=markdown
     nnoremap <silent><buffer> q <Cmd>close<CR>
-    let run = {'buf': bufnr('%'), 'tail': '', 'stopped': 0, 'done': 0}
+    let separate_progress = !empty(a:defaults)
+    let run = {'buf': bufnr('%'), 'pending': {}, 'progress': [], 'stopped': 0, 'done': 0}
+    if separate_progress && has('textprop')
+        let highlight = hlexists('Comment') ? 'Comment' : 'NonText'
+        call prop_type_add('CodexProgress', {'bufnr': run.buf, 'highlight': highlight, 'combine': 0})
+    endif
     let s:run = run
     execute 'file ' . fnameescape('[Codex ' . run.buf . ']')
-    call setline(1, ['> ' . a:text, '', ''])
+    call setline(1, ['> ' . a:text, ''])
+    normal! G
     setlocal nomodifiable
-    let run.job = job_start(argv, {
+    let options = {
                 \ 'cwd': cwd,
                 \ 'in_io': 'null',
                 \ 'out_mode': 'raw',
                 \ 'err_io': 'out',
-                \ 'out_cb': function('s:output', [run]),
+                \ 'out_cb': function('s:output', [run, 'out']),
                 \ 'close_cb': function('s:closed', [run]),
                 \ 'exit_cb': function('s:exited', [run]),
                 \ 'stoponexit': 'kill',
-                \ })
+                \ }
+    if separate_progress
+        let options.err_io = 'pipe'
+        let options.err_mode = 'raw'
+        let options.err_cb = function('s:output', [run, 'err'])
+    endif
+    let run.job = job_start(argv, options)
     if job_status(run.job) ==# 'fail'
         let run.done = 1
-        call s:append(run, "[Failed to start codex]\n")
+        call s:append(run, 'status', "[Failed to start codex]\n")
     endif
 endfunction
 
-command! -nargs=+ Codex call s:start(<q-args>)
+command! -nargs=+ CodexExec call s:start(<q-args>, [])
+command! -nargs=+ Codex call s:start(<q-args>,
+            \ ['--ephemeral', '--skip-git-repo-check', '--sandbox', 'workspace-write'])
 command! -nargs=0 CodexStop call s:stop()
 
 augroup codex
     autocmd!
+    autocmd BufWinEnter * call s:fold_progress()
     autocmd VimLeavePre * call s:stop()
 augroup END
