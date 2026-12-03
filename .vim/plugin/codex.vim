@@ -72,7 +72,7 @@ endfunction
 function! s:append(run, stream, text) abort
     let buf = a:run.buf
     let text = substitute(a:text, '\r', '', 'g')
-    if !bufexists(buf) || empty(text)
+    if a:run.output_unloaded || !bufloaded(buf) || empty(text)
         return
     endif
     let last = getbufinfo(buf)[0].linecount
@@ -127,6 +127,12 @@ function! s:output(run, stream, channel, text) abort
     call s:append(a:run, a:stream, a:text)
 endfunction
 
+function! s:unload_output(buf) abort
+    if !empty(s:run) && s:run.buf == a:buf
+        let s:run.output_unloaded = 1
+    endif
+endfunction
+
 function! s:closed(run, channel) abort
     let a:run.closed = 1
     call s:finish(a:run)
@@ -155,7 +161,8 @@ function! s:finish(run) abort
             call s:append(a:run, 'status', "\n[Stopped]\n")
         elseif a:run.code != 0
             call s:append(a:run, 'status', "\n[Failed (exit " . a:run.code . ")]\n")
-        elseif has('folding') && !empty(a:run.progress) && bufexists(a:run.buf)
+        elseif has('folding') && !empty(a:run.progress)
+                    \ && !a:run.output_unloaded && bufloaded(a:run.buf)
             call setbufvar(a:run.buf, 'codex_progress_folds', a:run.progress)
             for win in win_findbuf(a:run.buf)
                 call win_execute(win, 'call ' . expand('<SID>') . 'fold_progress()')
@@ -197,7 +204,8 @@ function! s:start(text, defaults) abort
     setlocal filetype=markdown
     nnoremap <silent><buffer> q <Cmd>close<CR>
     let separate_progress = !empty(a:defaults)
-    let run = {'buf': bufnr('%'), 'pending': {}, 'progress': [], 'stopped': 0, 'done': 0}
+    let run = {'buf': bufnr('%'), 'pending': {}, 'progress': [],
+                \ 'output_unloaded': 0, 'stopped': 0, 'done': 0}
     if separate_progress && has('textprop')
         let highlight = hlexists('Comment') ? 'Comment' : 'NonText'
         call prop_type_add('CodexProgress', {'bufnr': run.buf, 'highlight': highlight, 'combine': 0})
@@ -231,11 +239,12 @@ endfunction
 
 command! -nargs=+ CodexExec call s:start(<q-args>, [])
 command! -nargs=+ Codex call s:start(<q-args>,
-            \ ['--ephemeral', '--skip-git-repo-check', '--sandbox', 'workspace-write'])
+            \ ['--ephemeral', '--skip-git-repo-check', '--approve-for-me'])
 command! -nargs=0 CodexStop call s:stop()
 
 augroup codex
     autocmd!
+    autocmd BufUnload * call s:unload_output(str2nr(expand('<abuf>')))
     autocmd BufWinEnter * call s:fold_progress()
     autocmd VimLeavePre * call s:stop()
 augroup END
